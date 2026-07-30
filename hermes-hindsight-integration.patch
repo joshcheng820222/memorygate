@@ -1,0 +1,185 @@
+diff --git a/plugins/memory/hindsight/__init__.py b/plugins/memory/hindsight/__init__.py
+index b5b2aa8cd..909809deb 100644
+--- a/plugins/memory/hindsight/__init__.py
++++ b/plugins/memory/hindsight/__init__.py
+@@ -39,6 +39,7 @@ import os
+ import queue
+ import sys
+ import threading
++import time
+ 
+ from datetime import datetime, timezone
+ from typing import Any, Dict, List
+@@ -48,6 +49,26 @@ from hermes_constants import get_hermes_home
+ from tools.registry import tool_error
+ from hermes_cli.config import cfg_get
+ 
++# --- MemoryGate (local patch, registered in hermes-local-customization-maintenance) ---
++# Recall relevance gate. Loaded dynamically from the same
++# directory so a missing/broken gate module never breaks plugin load (fail-open).
++try:
++    import importlib.util as _gate_ilu
++    _gate_spec = _gate_ilu.spec_from_file_location(
++        "hindsight_memory_gate",
++        os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_gate.py"),
++    )
++    if _gate_spec is None or _gate_spec.loader is None:
++        raise ImportError("memory_gate spec unavailable")
++    _gate_mod = _gate_ilu.module_from_spec(_gate_spec)
++    _gate_spec.loader.exec_module(_gate_mod)
++    MemoryGate = _gate_mod.MemoryGate
++    _GATE_PASS, _GATE_UNCERTAIN, _GATE_SKIP = (
++        _gate_mod.PASS, _gate_mod.UNCERTAIN, _gate_mod.SKIP)
++except Exception:  # fail-open: gate unavailable
++    MemoryGate = None
++    _GATE_PASS, _GATE_UNCERTAIN, _GATE_SKIP = "pass", "uncertain", "skip"
++
+ logger = logging.getLogger(__name__)
+ 
+ _DEFAULT_API_URL = "https://api.hindsight.vectorize.io"
+@@ -672,6 +693,11 @@ class HindsightMemoryProvider(MemoryProvider):
+         self._prefetch_result = ""
+         self._prefetch_lock = threading.Lock()
+         self._prefetch_thread = None
++        # MemoryGate (local patch): generation counter for async result binding
++        # and the session the cached result belongs to. See.
++        self._prefetch_gen = 0
++        self._prefetch_result_session = ""
++        self._gate = None  # MemoryGate instance; None = gate disabled
+         # Single-writer model for retain. sync_turn() enqueues; the writer
+         # thread drains sequentially. Avoids spawning ad-hoc threads that
+         # can race the interpreter shutdown and emit "cannot schedule new
+@@ -1366,6 +1392,22 @@ class HindsightMemoryProvider(MemoryProvider):
+             self._recall_types = list(configured_types) or ["observation"]
+         self._recall_prompt_preamble = self._config.get("recall_prompt_preamble", "")
+         self._recall_max_input_chars = int(self._config.get("recall_max_input_chars", 800))
++
++        # --- MemoryGate (local patch) ---
++        gate_cfg = self._config.get("gate") or {}
++        if gate_cfg.get("enabled") and MemoryGate is not None:
++            if self._memory_mode == "context":
++                # context mode exposes no recall tools — a wrong SKIP has no
++                # manual fallback. Fail-safe: refuse to enable the gate.
++                logger.error(
++                    "MemoryGate: memory_mode=context exposes no recall tools; "
++                    "gate force-disabled for fail-safe ()")
++                self._gate = None
++            else:
++                self._gate = MemoryGate(gate_cfg)
++                logger.info("MemoryGate: enabled (mode=%s)", self._gate.mode)
++        else:
++            self._gate = None
+         self._retain_async = self._config.get("retain_async", True)
+ 
+         _client_version = "unknown"
+@@ -1484,10 +1526,17 @@ class HindsightMemoryProvider(MemoryProvider):
+             self._prefetch_thread.join(timeout=3.0)
+         with self._prefetch_lock:
+             result = self._prefetch_result
++            result_session = self._prefetch_result_session
+             self._prefetch_result = ""
++            self._prefetch_result_session = ""
+         if not result:
+             logger.debug("Prefetch: no results available")
+             return ""
++        # MemoryGate (local patch): drop results bound to a different session —
++        # concurrent sessions must never see each other's recalled memories.
++        if result_session and session_id and result_session != session_id:
++            logger.debug("Prefetch: dropping result bound to another session")
++            return ""
+         logger.debug("Prefetch: returning %d chars of context", len(result))
+         header = self._recall_prompt_preamble or (
+             "# Hindsight Memory (persistent cross-session context)\n"
+@@ -1506,20 +1555,53 @@ class HindsightMemoryProvider(MemoryProvider):
+         if self._shutting_down.is_set():
+             logger.debug("Prefetch: skipped (shutting down)")
+             return
++
++        # --- MemoryGate (local patch) ---
++        # Predict whether the NEXT turn needs recalled memories, using this
++        # turn's message. shadow mode: decide + log, never intercept.
++        gate_decision = _GATE_PASS
++        gate = self._gate
++        if gate is not None:
++            gate_decision = gate.evaluate(
++                query, bank_id=self._bank_id, session_id=session_id)
++            if gate_decision == _GATE_SKIP and gate.mode == "enforce":
++                with self._prefetch_lock:
++                    self._prefetch_gen += 1  # invalidate any in-flight result
++                    self._prefetch_result = ""
++                    self._prefetch_result_session = ""
++                logger.debug("MemoryGate: SKIP (enforce), prefetch slot invalidated")
++                return
++
+         # Truncate query to max chars
+         if self._recall_max_input_chars and len(query) > self._recall_max_input_chars:
+             query = query[:self._recall_max_input_chars]
+ 
++        # Bump generation and drop the previous result: a new recall is
++        # starting, so any late-arriving older result must not be injected.
++        with self._prefetch_lock:
++            self._prefetch_gen += 1
++            call_gen = self._prefetch_gen
++            self._prefetch_result = ""
++            self._prefetch_result_session = ""
++
++        # UNCERTAIN in enforce mode: run recall with a smaller budget.
++        recall_budget = self._budget
++        if (gate is not None and gate_decision == _GATE_UNCERTAIN
++                and gate.mode == "enforce"):
++            recall_budget = gate.uncertain_budget
++
+         def _run():
++            _t0 = time.monotonic()
++            num_results = 0
+             try:
+                 if self._prefetch_method == "reflect":
+                     logger.debug("Prefetch: calling reflect (bank=%s, query_len=%d)", self._bank_id, len(query))
+-                    resp = self._run_hindsight_operation(lambda client: client.areflect(bank_id=self._bank_id, query=query, budget=self._budget))
++                    resp = self._run_hindsight_operation(lambda client: client.areflect(bank_id=self._bank_id, query=query, budget=recall_budget))
+                     text = resp.text or ""
+                 else:
+                     recall_kwargs: dict = {
+                         "bank_id": self._bank_id, "query": query,
+-                        "budget": self._budget, "max_tokens": self._recall_max_tokens,
++                        "budget": recall_budget, "max_tokens": self._recall_max_tokens,
+                     }
+                     if self._recall_tags:
+                         recall_kwargs["tags"] = self._recall_tags
+@@ -1527,14 +1609,24 @@ class HindsightMemoryProvider(MemoryProvider):
+                     if self._recall_types:
+                         recall_kwargs["types"] = self._recall_types
+                     logger.debug("Prefetch: calling recall (bank=%s, query_len=%d, budget=%s)",
+-                                 self._bank_id, len(query), self._budget)
++                                 self._bank_id, len(query), recall_budget)
+                     resp = self._run_hindsight_operation(lambda client: client.arecall(**recall_kwargs))
+                     num_results = len(resp.results) if resp.results else 0
+                     logger.debug("Prefetch: recall returned %d results", num_results)
+                     text = "\n".join(f"- {r.text}" for r in resp.results if r.text) if resp.results else ""
+                 if text:
+                     with self._prefetch_lock:
+-                        self._prefetch_result = text
++                        # Only publish if this recall is still the latest one
++                        # (a SKIP or a newer queue_prefetch may have superseded).
++                        if call_gen == self._prefetch_gen:
++                            self._prefetch_result = text
++                            self._prefetch_result_session = session_id
++                if gate is not None:
++                    gate.annotate(
++                        self._bank_id, session_id,
++                        decision=gate_decision,
++                        recall_ms=round((time.monotonic() - _t0) * 1000),
++                        num_results=num_results, result_chars=len(text))
+             except Exception as e:
+                 logger.debug("Hindsight prefetch failed: %s", e, exc_info=True)
+ 
+@@ -1900,7 +1992,9 @@ class HindsightMemoryProvider(MemoryProvider):
+         if self._prefetch_thread and self._prefetch_thread.is_alive():
+             self._prefetch_thread.join(timeout=3.0)
+         with self._prefetch_lock:
++            self._prefetch_gen += 1  # MemoryGate: invalidate old-session results
+             self._prefetch_result = ""
++            self._prefetch_result_session = ""
+ 
+         # 3. Now rotate to the new session.
+         if parent_session_id:
