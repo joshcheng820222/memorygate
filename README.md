@@ -1,5 +1,7 @@
 # MemoryGate — Recall Relevance Gate for Hermes + Hindsight
 
+[中文文档](README-CN.md)
+
 A local patch for [Hermes Agent](https://github.com/NousResearch/hermes-agent)'s
 Hindsight memory provider that decides **whether a turn actually needs memory
 recall** — before the recall fires.
